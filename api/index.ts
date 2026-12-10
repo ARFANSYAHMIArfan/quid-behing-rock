@@ -8,6 +8,7 @@ import {
   HeadBucketCommand 
 } from "@aws-sdk/client-s3";
 import { Readable } from "stream";
+import { webdavRouter } from "../server/webdavRouter";
 
 const app = express();
 app.use(cors());
@@ -201,5 +202,9 @@ r2Router.delete("/files/:key", async (req, res) => {
 // Mount router under both /api/r2 and /r2 (to handle various rewrite styles)
 app.use("/api/r2", r2Router);
 app.use("/r2", r2Router);
+
+// Mount WebDAV router under both /api/webdav and /webdav
+app.use("/api/webdav", webdavRouter);
+app.use("/webdav", webdavRouter);
 
 export default app;

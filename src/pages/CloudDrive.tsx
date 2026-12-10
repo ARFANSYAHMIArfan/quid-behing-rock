@@ -1,20 +1,35 @@
 import { useState, useEffect, useRef, ChangeEvent } from "react";
-import { 
-  HardDrive, 
-  Upload, 
-  Download, 
-  Trash2, 
-  Loader2, 
-  FileText, 
-  ShieldCheck, 
-  Server, 
-  CheckCircle2, 
+import {
+  HardDrive,
+  Upload,
+  Download,
+  Trash2,
+  Loader2,
+  FileText,
+  ShieldCheck,
+  Server,
+  CheckCircle2,
   ExternalLink,
-  CloudRain,
   AlertCircle,
-  X
+  X,
+  Folder,
+  FolderPlus,
+  RefreshCw,
+  ArrowLeft,
+  Lock,
+  Unlock,
+  Globe
 } from "lucide-react";
-import { collection, query, where, onSnapshot, doc, setDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
+import {
+  collection,
+  query,
+  where,
+  onSnapshot,
+  doc,
+  setDoc,
+  deleteDoc,
+  serverTimestamp
+} from "firebase/firestore";
 import { db } from "../lib/firebase";
 import { useAuth } from "../contexts/AuthContext";
 import { useCrypto } from "../contexts/CryptoContext";
@@ -26,12 +41,14 @@ export interface DocumentMeta {
   sharedWith: string[];
   folderId: string;
   mimeType: string;
-  storageProvider?: "r2" | "telegram" | "lark";
-  storagePath: string; // R2 Object Key, e.g. `${docId}.enc`
+  storageProvider?: "r2" | "webdav" | "telegram" | "lark";
+  isEncrypted?: boolean;
+  plainTitle?: string;
+  storagePath: string; // R2 Object Key or WebDAV Path
   r2Bucket?: string;
   r2Url?: string;
   fileSize?: number;
-  encryptedTitle: {
+  encryptedTitle?: {
     ciphertext: string;
     iv: string;
     tag: string;
@@ -40,24 +57,72 @@ export interface DocumentMeta {
   updatedAt: any;
 }
 
+interface WebDAVItem {
+  path: string;
+  basename: string;
+  type: "file" | "directory";
+  size: number;
+  lastmod?: string;
+  mime?: string;
+  isEncrypted?: boolean;
+}
+
+interface WebDAVStatus {
+  configured: boolean;
+  connected: boolean;
+  host?: string;
+  basePath?: string;
+  isBitrix24?: boolean;
+  error?: string;
+}
+
+type ProviderChoice = "r2" | "webdav";
+type ViewFilter = "all" | "r2" | "webdav" | "webdav_live";
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, Array.from(chunk));
+  }
+  return btoa(binary);
+}
+
+function sanitizeFilename(name: string): string {
+  return name.replace(/[\\/:*?"<>|\0]/g, "_").trim() || "file";
+}
+
 export default function CloudDrive() {
   const { user } = useAuth();
   const { masterKey } = useCrypto();
 
   const [documents, setDocuments] = useState<{ meta: DocumentMeta; decryptedTitle: string }[]>([]);
+  const [uploadProvider, setUploadProvider] = useState<ProviderChoice>("r2");
+  const [webdavEncrypt, setWebdavEncrypt] = useState<boolean>(true);
+  const [viewFilter, setViewFilter] = useState<ViewFilter>("all");
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
+
   const [isUploading, setIsUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
   const [notification, setNotification] = useState<{
     type: "error" | "info" | "success";
     title?: string;
     message: string;
     docIdToDelete?: string;
   } | null>(null);
-  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState<{ meta: DocumentMeta; decryptedTitle: string } | null>(null);
-  
+
+  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState<{
+    meta: DocumentMeta;
+    decryptedTitle: string;
+  } | null>(null);
+
+  const [confirmDeleteWebdavItem, setConfirmDeleteWebdavItem] = useState<WebDAVItem | null>(null);
+
   const [r2Status, setR2Status] = useState<{
     configured: boolean;
     bucket?: string;
@@ -66,23 +131,67 @@ export default function CloudDrive() {
     customDomain?: string;
   } | null>(null);
 
+  const [webdavStatus, setWebdavStatus] = useState<WebDAVStatus | null>(null);
+  const [webdavPath, setWebdavPath] = useState<string>("/");
+  const [webdavItems, setWebdavItems] = useState<WebDAVItem[]>([]);
+  const [loadingWebdavList, setLoadingWebdavList] = useState(false);
+  const [showNewFolderInput, setShowNewFolderInput] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [creatingFolder, setCreatingFolder] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Check R2 backend status
+  // Check R2 and WebDAV backend status on mount
   useEffect(() => {
-    async function checkR2() {
+    async function checkStorageStatuses() {
       try {
-        const res = await fetch("/api/r2/status");
-        if (res.ok) {
-          const data = await res.json();
-          setR2Status(data);
+        const [r2Res, wdRes] = await Promise.allSettled([
+          fetch("/api/r2/status"),
+          fetch("/api/webdav/status")
+        ]);
+
+        if (r2Res.status === "fulfilled" && r2Res.value.ok) {
+          setR2Status(await r2Res.value.json());
+        }
+        if (wdRes.status === "fulfilled" && wdRes.value.ok) {
+          setWebdavStatus(await wdRes.value.json());
         }
       } catch (err) {
-        console.warn("Failed to check R2 status:", err);
+        console.warn("Failed to check storage statuses:", err);
       }
     }
-    checkR2();
+    checkStorageStatuses();
   }, []);
+
+  // Load live WebDAV directory when switching to Live Explorer or changing path
+  const fetchWebdavDirectory = async (pathToLoad: string = webdavPath) => {
+    setLoadingWebdavList(true);
+    try {
+      const res = await fetch(`/api/webdav/list?path=${encodeURIComponent(pathToLoad)}`);
+      const contentType = res.headers.get("content-type") || "";
+      if (!res.ok) {
+        const errData = contentType.includes("application/json") ? await res.json() : null;
+        throw new Error(errData?.message || `Ralat pelayan WebDAV (HTTP ${res.status})`);
+      }
+      const data = await res.json();
+      setWebdavItems(data.items || []);
+      setWebdavPath(data.currentPath || pathToLoad);
+    } catch (err: any) {
+      setNotification({
+        type: "error",
+        title: "Ralat Membaca Direktori WebDAV",
+        message: err.message || "Gagal menyenaraikan fail daripada pelayan WebDAV."
+      });
+    } finally {
+      setLoadingWebdavList(false);
+    }
+  };
+
+  useEffect(() => {
+    if (viewFilter === "webdav_live" && webdavStatus?.configured && webdavStatus?.connected) {
+      fetchWebdavDirectory(webdavPath);
+    }
+  }, [viewFilter, webdavStatus?.connected]);
 
   // Listen to Firestore documents for the current user
   useEffect(() => {
@@ -98,118 +207,211 @@ export default function CloudDrive() {
         const data = docSnap.data() as Omit<DocumentMeta, "id">;
         const meta: DocumentMeta = {
           ...data,
-          id: docSnap.id,
+          id: docSnap.id
         };
 
-        // Decrypt title client-side
-        let decryptedTitle = "Encrypted File";
-        try {
-          if (meta.encryptedTitle) {
+        let decryptedTitle = meta.plainTitle || "Encrypted File";
+        if (meta.isEncrypted !== false && meta.encryptedTitle) {
+          try {
             const titleBytes = await CryptoEngine.decryptPayload(meta.encryptedTitle, masterKey);
             decryptedTitle = new TextDecoder().decode(titleBytes);
+          } catch {
+            decryptedTitle = meta.plainTitle || "Encrypted File";
           }
-        } catch (e) {
-          console.warn("Could not decrypt title for doc:", meta.id);
         }
 
         return { meta, decryptedTitle };
       });
 
       const resolved = await Promise.all(docPromises);
+      resolved.sort((a, b) => {
+        const tA = a.meta.createdAt?.toMillis?.() || a.meta.createdAt?.seconds * 1000 || 0;
+        const tB = b.meta.createdAt?.toMillis?.() || b.meta.createdAt?.seconds * 1000 || 0;
+        return tB - tA;
+      });
       setDocuments(resolved);
     });
 
     return () => unsubscribe();
   }, [user, masterKey]);
 
-  // Handle Client-Side Encrypted Upload directly to Cloudflare R2
+  // Handle Upload to either Cloudflare R2 or WebDAV (E2EE or Raw)
   const handleFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !user || !masterKey) return;
 
+    if (uploadProvider === "webdav" && !webdavStatus?.configured) {
+      setNotification({
+        type: "error",
+        title: "WebDAV Belum Dikonfigurasi",
+        message: "Sila tetapkan pemboleh ubah persekitaran WEBDAV_URL, WEBDAV_USER, dan WEBDAV_PASS pada pelayan terlebih dahulu."
+      });
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+
     setIsUploading(true);
-    setUploadStatus("Mengenripsi fail secara tempatan (AES-256-GCM)...");
+    setNotification(null);
+
     try {
-      // 1. Read file as ArrayBuffer & Encrypt client-side
       const buffer = await file.arrayBuffer();
-      const bytes = new Uint8Array(buffer);
-
-      // 2. Encrypt the file payload using AES-256-GCM
-      const encryptedFile = await CryptoEngine.encryptPayload(bytes, masterKey);
-
-      // 3. Encrypt the filename
-      const titleBytes = new TextEncoder().encode(file.name);
-      const encryptedTitle = await CryptoEngine.encryptPayload(titleBytes, masterKey);
-
-      // 4. Generate Document ID & R2 Object Key
+      const rawBytes = new Uint8Array(buffer);
       const docId = crypto.randomUUID();
-      const objectKey = `${docId}.enc`;
+      const targetFolder = selectedFolder || "root";
 
-      const payloadString = JSON.stringify(encryptedFile);
-      const base64Data = btoa(encodeURIComponent(payloadString).replace(/%([0-9A-F]{2})/g,
-          (match, p1) => String.fromCharCode('0x' + p1 as any)));
+      if (uploadProvider === "r2") {
+        setUploadStatus("Mengenripsi fail secara tempatan (AES-256-GCM)...");
+        const encryptedFile = await CryptoEngine.encryptPayload(rawBytes, masterKey);
+        const titleBytes = new TextEncoder().encode(file.name);
+        const encryptedTitle = await CryptoEngine.encryptPayload(titleBytes, masterKey);
 
-      setUploadStatus("Memuat naik fail disulitkan ke Cloudflare R2...");
+        const objectKey = `${docId}.enc`;
+        const payloadBytes = new TextEncoder().encode(JSON.stringify(encryptedFile));
+        const base64Data = uint8ArrayToBase64(payloadBytes);
 
-      const uploadRes = await fetch("/api/r2/upload", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          key: objectKey,
-          base64Data: base64Data,
-          contentType: "application/octet-stream"
-        })
-      });
+        setUploadStatus("Memuat naik fail disulitkan ke Cloudflare R2...");
+        const uploadRes = await fetch("/api/r2/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            key: objectKey,
+            base64Data,
+            contentType: "application/octet-stream"
+          })
+        });
 
-      if (!uploadRes.ok) {
-        let errMsg = `Ralat pelayan (HTTP ${uploadRes.status})`;
-        try {
-          const contentType = uploadRes.headers.get("content-type") || "";
-          if (contentType.includes("application/json")) {
-            const errData = await uploadRes.json();
-            errMsg = errData.message || errData.error || errMsg;
-          } else {
-            const rawText = await uploadRes.text();
-            if (uploadRes.status === 404) {
-              errMsg = "Laluan '/api/r2/upload' tidak ditemui (404). Sila pastikan Vercel Serverless Function (api/index.ts) telah dideploy.";
-            } else if (uploadRes.status === 413) {
-              errMsg = "Saiz fail terlalu besar untuk had pelayan (HTTP 413: Payload Too Large).";
-            } else if (rawText) {
-              errMsg = rawText.slice(0, 160);
-            }
-          }
-        } catch {
-          // ignore
+        if (!uploadRes.ok) {
+          throw new Error(await extractErrorMessage(uploadRes, "/api/r2/upload"));
         }
-        throw new Error(errMsg);
+
+        const uploadData = await uploadRes.json();
+        const publicUrl =
+          uploadData.publicUrl ||
+          `https://pub-bceec50286f2449da6fb6c9737572025.r2.dev/${objectKey}`;
+
+        setUploadStatus("Menyimpan metadata ke pangkalan data selamat...");
+        await setDoc(doc(db, "documents", docId), {
+          ownerId: user.uid,
+          sharedWith: [],
+          folderId: targetFolder,
+          mimeType: file.type || "application/octet-stream",
+          storageProvider: "r2",
+          isEncrypted: true,
+          storagePath: objectKey,
+          r2Bucket: r2Status?.bucket || "rfnsyhmi-workspace",
+          r2Url: publicUrl,
+          fileSize: file.size,
+          encryptedTitle,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+
+        setNotification({
+          type: "success",
+          message: `Fail "${file.name}" berjaya disulitkan dan dimuat naik ke Cloudflare R2.`
+        });
+      } else {
+        // Upload to WebDAV (Bitrix24 / Server WebDAV)
+        const baseDir = viewFilter === "webdav_live" ? webdavPath : "/";
+        const normalizedDir = baseDir === "/" ? "" : baseDir.replace(/\/+$/, "");
+
+        if (webdavEncrypt) {
+          setUploadStatus("Mengenripsi fail secara tempatan (AES-256-GCM)...");
+          const encryptedFile = await CryptoEngine.encryptPayload(rawBytes, masterKey);
+          const titleBytes = new TextEncoder().encode(file.name);
+          const encryptedTitle = await CryptoEngine.encryptPayload(titleBytes, masterKey);
+
+          const remotePath = `${normalizedDir}/${docId}.enc`;
+          const payloadBytes = new TextEncoder().encode(JSON.stringify(encryptedFile));
+          const base64Data = uint8ArrayToBase64(payloadBytes);
+
+          setUploadStatus("Memuat naik fail E2EE ke pelayan WebDAV...");
+          const uploadRes = await fetch("/api/webdav/upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              path: remotePath,
+              base64Data,
+              contentType: "application/octet-stream"
+            })
+          });
+
+          if (!uploadRes.ok) {
+            throw new Error(await extractErrorMessage(uploadRes, "/api/webdav/upload"));
+          }
+
+          setUploadStatus("Menyimpan metadata bilik kebal ke Firestore...");
+          await setDoc(doc(db, "documents", docId), {
+            ownerId: user.uid,
+            sharedWith: [],
+            folderId: targetFolder,
+            mimeType: file.type || "application/octet-stream",
+            storageProvider: "webdav",
+            isEncrypted: true,
+            storagePath: remotePath,
+            fileSize: file.size,
+            encryptedTitle,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          });
+
+          setNotification({
+            type: "success",
+            message: `Fail "${file.name}" berjaya disulitkan (E2EE) dan dimuat naik ke WebDAV.`
+          });
+        } else {
+          // Raw unencrypted upload directly to WebDAV
+          const safeName = sanitizeFilename(file.name);
+          const remotePath = `${normalizedDir}/${safeName}`;
+          const base64Data = uint8ArrayToBase64(rawBytes);
+
+          setUploadStatus("Memuat naik fail asal (Raw) ke pelayan WebDAV...");
+          const uploadRes = await fetch("/api/webdav/upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              path: remotePath,
+              base64Data,
+              contentType: file.type || "application/octet-stream"
+            })
+          });
+
+          if (!uploadRes.ok) {
+            throw new Error(await extractErrorMessage(uploadRes, "/api/webdav/upload"));
+          }
+
+          setUploadStatus("Merekodkan fail ke senarai Cloud Drive...");
+          await setDoc(doc(db, "documents", docId), {
+            ownerId: user.uid,
+            sharedWith: [],
+            folderId: targetFolder,
+            mimeType: file.type || "application/octet-stream",
+            storageProvider: "webdav",
+            isEncrypted: false,
+            plainTitle: file.name,
+            storagePath: remotePath,
+            fileSize: file.size,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          });
+
+          setNotification({
+            type: "success",
+            message: `Fail asal "${file.name}" berjaya dimuat naik ke WebDAV (${remotePath}).`
+          });
+        }
+
+        if (viewFilter === "webdav_live") {
+          fetchWebdavDirectory(webdavPath);
+        }
       }
-
-      const uploadData = await uploadRes.json();
-
-      setUploadStatus("Menyimpan metadata ke pangkalan data selamat...");
-
-      const publicUrl = uploadData.publicUrl || `https://pub-bceec50286f2449da6fb6c9737572025.r2.dev/${objectKey}`;
-
-      // Save document record in Firestore
-      const docRef = doc(db, "documents", docId);
-      await setDoc(docRef, {
-        ownerId: user.uid,
-        sharedWith: [],
-        folderId: "root",
-        mimeType: file.type || "application/octet-stream",
-        storageProvider: "r2",
-        storagePath: objectKey,
-        r2Bucket: r2Status?.bucket || "rfnsyhmi-workspace",
-        r2Url: publicUrl,
-        fileSize: file.size,
-        encryptedTitle: encryptedTitle,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
-      });
-
     } catch (error: any) {
       console.error("File upload failed:", error);
-      alert(`Gagal menyulitkan atau menyimpan fail: ${error.message || error}`);
+      setNotification({
+        type: "error",
+        title: "Muat Naik Gagal",
+        message: `Gagal memuat naik atau memproses fail: ${error.message || error}`
+      });
     } finally {
       setIsUploading(false);
       setUploadStatus(null);
@@ -217,80 +419,96 @@ export default function CloudDrive() {
     }
   };
 
-  // Download & Decrypt from Cloudflare R2
-  const handleDownloadAndDecrypt = async (docItem: { meta: DocumentMeta; decryptedTitle: string }) => {
+  async function extractErrorMessage(res: Response, endpoint: string): Promise<string> {
+    let errMsg = `Ralat pelayan (HTTP ${res.status})`;
+    try {
+      const contentType = res.headers.get("content-type") || "";
+      if (contentType.includes("application/json")) {
+        const errData = await res.json();
+        errMsg = errData.message || errData.error || errMsg;
+      } else {
+        const rawText = await res.text();
+        if (res.status === 404) {
+          errMsg = `Laluan '${endpoint}' tidak ditemui (404).`;
+        } else if (res.status === 413) {
+          errMsg = "Saiz fail terlalu besar untuk had pelayan (HTTP 413: Payload Too Large).";
+        } else if (rawText) {
+          errMsg = rawText.slice(0, 160);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return errMsg;
+  }
+
+  // Download (and decrypt if encrypted) from R2 or WebDAV
+  const handleDownloadDocument = async (docItem: { meta: DocumentMeta; decryptedTitle: string }) => {
     if (!masterKey) return;
     setDownloadingId(docItem.meta.id);
-    setDownloadStatus("Mengambil data dari Cloudflare R2...");
+    const isWebDAV = docItem.meta.storageProvider === "webdav";
+    const isEncrypted = docItem.meta.isEncrypted !== false;
+
+    setDownloadStatus(isWebDAV ? "Mengambil data dari WebDAV..." : "Mengambil data dari Cloudflare R2...");
     setNotification(null);
-    
+
     try {
       const objectKey = docItem.meta.storagePath || `${docItem.meta.id}.enc`;
-      const downloadUrl = `/api/r2/download/${encodeURIComponent(objectKey)}`;
+      const downloadUrl = isWebDAV
+        ? `/api/webdav/download?path=${encodeURIComponent(objectKey)}`
+        : `/api/r2/download/${encodeURIComponent(objectKey)}`;
 
       const res = await fetch(downloadUrl);
       if (!res.ok) {
-        let errMsg = `Ralat pelayan (HTTP ${res.status})`;
-        try {
-          const contentType = res.headers.get("content-type") || "";
-          if (contentType.includes("application/json")) {
-            const errJson = await res.json();
-            if (errJson.error === "NoSuchKey" || res.status === 404) {
-              setNotification({
-                type: "error",
-                title: "Objek Tidak Dijumpai dalam Storan R2 (NoSuchKey)",
-                message: `Fail "${docItem.decryptedTitle}" (${objectKey}) tidak wujud dalam bucket Cloudflare R2 anda. Fail ini mungkin rekod metadata yang dicipta sebelum konfigurasi bucket ini dimuat naik secara penuh.`,
-                docIdToDelete: docItem.meta.id
-              });
-              return;
-            }
-            errMsg = errJson.message || errMsg;
-          } else {
-            const errText = await res.text().catch(() => "");
-            if (errText) errMsg = errText.slice(0, 160);
+        const contentType = res.headers.get("content-type") || "";
+        if (contentType.includes("application/json")) {
+          const errJson = await res.json();
+          if (errJson.error === "NoSuchKey" || res.status === 404) {
+            setNotification({
+              type: "error",
+              title: `Fail Tidak Dijumpai dalam ${isWebDAV ? "WebDAV" : "Storan R2"}`,
+              message: `Fail "${docItem.decryptedTitle}" (${objectKey}) tidak wujud pada pelayan storan.`,
+              docIdToDelete: docItem.meta.id
+            });
+            return;
           }
-        } catch {
-          // ignore
+          throw new Error(errJson.message || `HTTP ${res.status}`);
         }
-        throw new Error(errMsg);
+        throw new Error(await extractErrorMessage(res, downloadUrl));
       }
 
-      setDownloadStatus("Mendekripsi fail dengan AES-256-GCM...");
       const blob = await res.blob();
-      const text = await blob.text();
-      let encryptedFile: any;
-      try {
-        encryptedFile = JSON.parse(text);
-      } catch (jsonErr) {
-        throw new Error("Kandungan fail yang dimuat turun bukan format enkripsi yang sah.");
+
+      if (isEncrypted) {
+        setDownloadStatus("Mendekripsi fail dengan AES-256-GCM...");
+        const text = await blob.text();
+        let encryptedFile: any;
+        try {
+          encryptedFile = JSON.parse(text);
+        } catch {
+          throw new Error("Kandungan fail yang dimuat turun bukan format enkripsi yang sah.");
+        }
+
+        const decryptedBytes = await CryptoEngine.decryptPayload(encryptedFile, masterKey);
+        const outBlob = new Blob([decryptedBytes], { type: docItem.meta.mimeType });
+        triggerBrowserDownload(outBlob, docItem.decryptedTitle);
+        setNotification({
+          type: "success",
+          message: `Fail "${docItem.decryptedTitle}" berjaya dimuat turun dan didekripsi!`
+        });
+      } else {
+        triggerBrowserDownload(blob, docItem.decryptedTitle);
+        setNotification({
+          type: "success",
+          message: `Fail "${docItem.decryptedTitle}" berjaya dimuat turun daripada WebDAV.`
+        });
       }
-
-      // Decrypt the payload in memory
-      const decryptedBytes = await CryptoEngine.decryptPayload(encryptedFile, masterKey);
-
-      // Create a Blob from the decrypted bytes
-      const outBlob = new Blob([decryptedBytes], { type: docItem.meta.mimeType });
-      const url = URL.createObjectURL(outBlob);
-
-      // Trigger download
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = docItem.decryptedTitle;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
-      setNotification({
-        type: "success",
-        message: `Fail "${docItem.decryptedTitle}" berjaya dimuat turun dan didekripsi!`
-      });
     } catch (error: any) {
-      console.warn("Failed to download/decrypt:", error.message || error);
+      console.warn("Failed to download:", error.message || error);
       setNotification({
         type: "error",
         title: "Ralat Muat Turun",
-        message: `Gagal memuat turun atau mendekripsi fail: ${error.message || error}`
+        message: `Gagal memuat turun fail: ${error.message || error}`
       });
     } finally {
       setDownloadingId(null);
@@ -298,31 +516,97 @@ export default function CloudDrive() {
     }
   };
 
-  // Delete file from Cloudflare R2 and Firestore
+  // Download directly from Live WebDAV Explorer
+  const handleDownloadLiveWebdav = async (item: WebDAVItem) => {
+    setDownloadingId(item.path);
+    setDownloadStatus("Memuat turun dari WebDAV...");
+    setNotification(null);
+
+    try {
+      const downloadUrl = `/api/webdav/download?path=${encodeURIComponent(item.path)}`;
+      const res = await fetch(downloadUrl);
+      if (!res.ok) {
+        throw new Error(await extractErrorMessage(res, downloadUrl));
+      }
+
+      const blob = await res.blob();
+      if (item.isEncrypted && masterKey) {
+        try {
+          const text = await blob.text();
+          const parsed = JSON.parse(text);
+          if (parsed && parsed.ciphertext && parsed.iv && parsed.tag) {
+            setDownloadStatus("Mendekripsi fail .enc dengan AES-256-GCM...");
+            const decryptedBytes = await CryptoEngine.decryptPayload(parsed, masterKey);
+            const cleanName = item.basename.replace(/\.enc$/i, "") || "decrypted-file";
+            triggerBrowserDownload(new Blob([decryptedBytes]), cleanName);
+            setNotification({
+              type: "success",
+              message: `Fail tersulit "${item.basename}" berjaya didekripsi dan dimuat turun!`
+            });
+            return;
+          }
+        } catch {
+          // Fall back to downloading raw blob if not valid E2EE payload
+        }
+      }
+
+      triggerBrowserDownload(blob, item.basename);
+      setNotification({
+        type: "success",
+        message: `Fail "${item.basename}" berjaya dimuat turun daripada WebDAV.`
+      });
+    } catch (error: any) {
+      setNotification({
+        type: "error",
+        title: "Ralat Muat Turun WebDAV",
+        message: error.message || "Gagal memuat turun fail daripada pelayan WebDAV."
+      });
+    } finally {
+      setDownloadingId(null);
+      setDownloadStatus(null);
+    }
+  };
+
+  function triggerBrowserDownload(blob: Blob, filename: string) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  // Delete file from R2 or WebDAV + Firestore
   const executeDelete = async (docItem: { meta: DocumentMeta; decryptedTitle: string }) => {
     setConfirmDeleteDoc(null);
     setDeletingId(docItem.meta.id);
     try {
       const objectKey = docItem.meta.storagePath || `${docItem.meta.id}.enc`;
-      
-      // Delete object from Cloudflare R2
+      const isWebDAV = docItem.meta.storageProvider === "webdav";
+
       try {
-        await fetch(`/api/r2/files/${encodeURIComponent(objectKey)}`, {
-          method: "DELETE"
-        });
-      } catch (r2Err) {
-        console.warn("R2 delete warning:", r2Err);
+        if (isWebDAV) {
+          await fetch(`/api/webdav/file?path=${encodeURIComponent(objectKey)}`, {
+            method: "DELETE"
+          });
+        } else {
+          await fetch(`/api/r2/files/${encodeURIComponent(objectKey)}`, {
+            method: "DELETE"
+          });
+        }
+      } catch (storageErr) {
+        console.warn("Storage delete warning:", storageErr);
       }
 
-      // Delete metadata from Firestore
       await deleteDoc(doc(db, "documents", docItem.meta.id));
-      
+
       setNotification({
         type: "success",
-        message: `Rekod "${docItem.decryptedTitle}" berjaya dipadam dari bilik kebal.`
+        message: `Rekod "${docItem.decryptedTitle}" berjaya dipadam.`
       });
     } catch (error: any) {
-      console.warn("Failed to delete:", error);
       setNotification({
         type: "error",
         title: "Ralat Pemadaman",
@@ -333,8 +617,71 @@ export default function CloudDrive() {
     }
   };
 
-  const handleDelete = (docItem: { meta: DocumentMeta; decryptedTitle: string }) => {
-    setConfirmDeleteDoc(docItem);
+  // Delete file directly from Live WebDAV Explorer
+  const executeDeleteWebdavItem = async (item: WebDAVItem) => {
+    setConfirmDeleteWebdavItem(null);
+    setDeletingId(item.path);
+    try {
+      const res = await fetch(`/api/webdav/file?path=${encodeURIComponent(item.path)}`, {
+        method: "DELETE"
+      });
+      if (!res.ok) {
+        throw new Error(await extractErrorMessage(res, "/api/webdav/file"));
+      }
+      setNotification({
+        type: "success",
+        message: `"${item.basename}" berjaya dipadam daripada pelayan WebDAV.`
+      });
+      fetchWebdavDirectory(webdavPath);
+    } catch (error: any) {
+      setNotification({
+        type: "error",
+        title: "Ralat Pemadaman WebDAV",
+        message: error.message || "Gagal memadam item WebDAV."
+      });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  // Create new folder in Live WebDAV Explorer
+  const handleCreateWebdavFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = sanitizeFilename(newFolderName);
+    if (!cleaned) return;
+
+    setCreatingFolder(true);
+    try {
+      const base = webdavPath === "/" ? "" : webdavPath.replace(/\/+$/, "");
+      const target = `${base}/${cleaned}`;
+      const res = await fetch("/api/webdav/mkdir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: target })
+      });
+      if (!res.ok) {
+        throw new Error(await extractErrorMessage(res, "/api/webdav/mkdir"));
+      }
+      setNewFolderName("");
+      setShowNewFolderInput(false);
+      fetchWebdavDirectory(webdavPath);
+    } catch (err: any) {
+      setNotification({
+        type: "error",
+        title: "Gagal Mencipta Folder",
+        message: err.message || "Ralat semasa mencipta folder pada WebDAV."
+      });
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
+  const navigateWebdavUp = () => {
+    if (webdavPath === "/" || !webdavPath) return;
+    const parts = webdavPath.split("/").filter(Boolean);
+    parts.pop();
+    const parent = parts.length > 0 ? `/${parts.join("/")}` : "/";
+    fetchWebdavDirectory(parent);
   };
 
   const formatFileSize = (bytes?: number) => {
@@ -345,64 +692,139 @@ export default function CloudDrive() {
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
   };
 
+  const filteredDocuments = documents.filter((item) => {
+    if (viewFilter === "r2" && item.meta.storageProvider === "webdav") return false;
+    if (viewFilter === "webdav" && item.meta.storageProvider !== "webdav") return false;
+    if (selectedFolder && item.meta.folderId !== selectedFolder) return false;
+    return true;
+  });
+
   return (
-    <div className="flex h-full flex-col p-8 bg-slate-50 overflow-y-auto">
-      {/* Header */}
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+    <div className="flex h-full flex-col p-6 sm:p-8 bg-slate-50 overflow-y-auto">
+      {/* Header & Upload Target Bar */}
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900 flex items-center gap-3">
             <HardDrive className="h-6 w-6 text-sky-600" />
             Cloud Drive Vault
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Zero-Knowledge Client-Side AES-256-GCM Encrypted Cloud Storage
+            Storan Dwi-Enjin: Cloudflare R2 &amp; WebDAV (Bitrix24 Drive)
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <input 
-            type="file" 
-            ref={fileInputRef} 
-            onChange={handleFileUpload} 
-            className="hidden" 
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Provider Selector */}
+          <div className="inline-flex rounded-lg border border-slate-200 bg-white p-1 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setUploadProvider("r2")}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                uploadProvider === "r2"
+                  ? "bg-slate-900 text-white"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Cloudflare R2
+            </button>
+            <button
+              type="button"
+              onClick={() => setUploadProvider("webdav")}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                uploadProvider === "webdav"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              WebDAV {webdavStatus?.isBitrix24 ? "(Bitrix24)" : ""}
+            </button>
+          </div>
+
+          {/* Encryption Toggle when WebDAV is active */}
+          {uploadProvider === "webdav" && (
+            <div className="inline-flex rounded-lg border border-slate-200 bg-white p-1 shadow-xs">
+              <button
+                type="button"
+                onClick={() => setWebdavEncrypt(true)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                  webdavEncrypt
+                    ? "bg-emerald-600 text-white"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+                title="Sulitkan fail dengan AES-256-GCM sebelum dimuat naik"
+              >
+                <Lock className="h-3 w-3" />
+                E2EE
+              </button>
+              <button
+                type="button"
+                onClick={() => setWebdavEncrypt(false)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                  !webdavEncrypt
+                    ? "bg-amber-600 text-white"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+                title="Muat naik fail asal supaya boleh dibuka terus di Bitrix24 / aplikasi WebDAV lain"
+              >
+                <Unlock className="h-3 w-3" />
+                Fail Asal
+              </button>
+            </div>
+          )}
+
+          <input
+            type="file"
+            ref={fileInputRef}
+            onChange={handleFileUpload}
+            className="hidden"
           />
-          <button 
+          <button
             onClick={() => fileInputRef.current?.click()}
             disabled={isUploading}
-            className="flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-sky-500 disabled:opacity-60 disabled:cursor-not-allowed transition-all"
+            className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold text-white shadow-sm disabled:opacity-60 disabled:cursor-not-allowed transition-all ${
+              uploadProvider === "webdav"
+                ? "bg-indigo-600 hover:bg-indigo-500"
+                : "bg-sky-600 hover:bg-sky-500"
+            }`}
           >
             {isUploading ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                {uploadStatus || "Mengenripsi & Memuat Naik..."}
+                {uploadStatus || "Memuat Naik..."}
               </>
             ) : (
               <>
                 <Upload className="h-4 w-4" />
-                Muat Naik ke Cloudflare R2
+                Muat Naik ke {uploadProvider === "webdav" ? "WebDAV" : "Cloudflare R2"}
               </>
             )}
           </button>
         </div>
       </div>
 
-      {/* Notification / Error / Warning Banner */}
+      {/* Notification Banner */}
       {notification && (
-        <div className={`mb-6 rounded-xl border p-4 shadow-sm flex items-start justify-between gap-3 animate-in fade-in ${
-          notification.type === "error" 
-            ? "bg-rose-50 border-rose-200 text-rose-900" 
-            : notification.type === "success" 
-            ? "bg-emerald-50 border-emerald-200 text-emerald-900" 
-            : "bg-sky-50 border-sky-200 text-sky-900"
-        }`}>
+        <div
+          className={`mb-6 rounded-xl border p-4 shadow-sm flex items-start justify-between gap-3 ${
+            notification.type === "error"
+              ? "bg-rose-50 border-rose-200 text-rose-900"
+              : notification.type === "success"
+              ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+              : "bg-sky-50 border-sky-200 text-sky-900"
+          }`}
+        >
           <div className="flex items-start gap-3">
-            <AlertCircle className={`h-5 w-5 shrink-0 mt-0.5 ${
-              notification.type === "error" ? "text-rose-600" : notification.type === "success" ? "text-emerald-600" : "text-sky-600"
-            }`} />
+            <AlertCircle
+              className={`h-5 w-5 shrink-0 mt-0.5 ${
+                notification.type === "error"
+                  ? "text-rose-600"
+                  : notification.type === "success"
+                  ? "text-emerald-600"
+                  : "text-sky-600"
+              }`}
+            />
             <div>
-              {notification.title && (
-                <h4 className="text-sm font-bold mb-1">{notification.title}</h4>
-              )}
+              {notification.title && <h4 className="text-sm font-bold mb-1">{notification.title}</h4>}
               <p className="text-xs leading-relaxed opacity-90">{notification.message}</p>
               {notification.docIdToDelete && (
                 <div className="mt-2.5 flex items-center gap-2">
@@ -424,13 +846,13 @@ export default function CloudDrive() {
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700 shadow-xs transition-colors"
                   >
-                    <Trash2 className="h-3.5 w-3.5" /> Padam Rekod Lapuk Ini dari Senarai
+                    <Trash2 className="h-3.5 w-3.5" /> Padam Rekod Lapuk Ini
                   </button>
                 </div>
               )}
             </div>
           </div>
-          <button 
+          <button
             onClick={() => setNotification(null)}
             className="p-1 rounded-lg hover:bg-black/5 text-slate-500 hover:text-slate-800 transition-colors"
           >
@@ -439,99 +861,427 @@ export default function CloudDrive() {
         </div>
       )}
 
-      {/* Cloudflare R2 Storage Engine Status Card */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4 mb-6 shadow-sm">
-        <div className="flex items-start justify-between flex-wrap gap-3">
+      {/* Dual Storage Status Cards */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
+        {/* Cloudflare R2 Status Card */}
+        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs">
           <div className="flex items-start gap-3.5">
-            <div className="h-10 w-10 rounded-xl bg-orange-100 flex items-center justify-center text-orange-600 shrink-0">
+            <div className="h-10 w-10 rounded-xl bg-orange-50 border border-orange-100 flex items-center justify-center text-orange-600 shrink-0">
               <Server className="h-5 w-5" />
             </div>
-            <div>
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <h3 className="text-sm font-bold text-slate-900">
-                  Cloudflare R2 Object Storage
-                </h3>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 font-semibold text-[11px] border border-emerald-200">
-                  <CheckCircle2 className="h-3 w-3" />
-                  Bucket: {r2Status?.bucket || "rfnsyhmi-workspace"} (Connected)
-                </span>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 font-medium text-[11px] border border-sky-200">
-                  <ShieldCheck className="h-3 w-3 mr-1" /> E2EE AES-256-GCM
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="text-sm font-bold text-slate-900">Cloudflare R2 Storage</h3>
+                <span className="text-[11px] font-semibold text-emerald-700 flex items-center gap-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  Connected · E2EE
                 </span>
               </div>
-              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Storan berprestasi tinggi serasi S3 dengan sifar yuran pemindahan (zero egress fees). Semua fail disulitkan secara penuh di sisi klien sebelum disimpan ke bucket R2 anda.
+              <p className="text-xs text-slate-500 mt-1">
+                Bucket: <code className="font-mono text-slate-700">{r2Status?.bucket || "rfnsyhmi-workspace"}</code>
               </p>
-              <div className="mt-2 flex items-center gap-4 text-[11px] text-slate-500 flex-wrap">
-                <span><strong>Account ID:</strong> <code className="font-mono text-slate-700">582f56f4b43ffae6cd39f32868762050</code></span>
-                <span><strong>Domain:</strong> <a href="https://rfnsyhmi.dpdns.org" target="_blank" rel="noreferrer" className="text-sky-600 hover:underline inline-flex items-center gap-0.5">rfnsyhmi.dpdns.org <ExternalLink className="h-2.5 w-2.5" /></a></span>
-                <span><strong>Public Dev:</strong> <code className="font-mono text-slate-700">pub-bceec50286f2449da6fb6c9737572025.r2.dev</code></span>
+              <div className="mt-1.5 flex items-center gap-3 text-[11px] text-slate-500 flex-wrap">
+                <a
+                  href="https://rfnsyhmi.dpdns.org"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-sky-600 hover:underline inline-flex items-center gap-0.5"
+                >
+                  rfnsyhmi.dpdns.org <ExternalLink className="h-2.5 w-2.5" />
+                </a>
+                <span className="font-mono truncate">AES-256-GCM Zero-Knowledge</span>
               </div>
+            </div>
+          </div>
+        </div>
+
+        {/* WebDAV (Bitrix24 / Server) Status Card */}
+        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs">
+          <div className="flex items-start gap-3.5">
+            <div className="h-10 w-10 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 shrink-0">
+              <Globe className="h-5 w-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="text-sm font-bold text-slate-900">
+                  WebDAV Storage {webdavStatus?.isBitrix24 ? "(Bitrix24 Drive)" : ""}
+                </h3>
+                {webdavStatus?.configured ? (
+                  webdavStatus.connected ? (
+                    <span className="text-[11px] font-semibold text-emerald-700 flex items-center gap-1">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                      Connected
+                    </span>
+                  ) : (
+                    <span className="text-[11px] font-semibold text-rose-600 flex items-center gap-1">
+                      <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+                      Ralat Sambungan
+                    </span>
+                  )
+                ) : (
+                  <span className="text-[11px] font-semibold text-amber-700 flex items-center gap-1">
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                    Belum Dikonfigurasi
+                  </span>
+                )}
+              </div>
+
+              {webdavStatus?.configured ? (
+                <>
+                  <p className="text-xs text-slate-500 mt-1 truncate">
+                    Hos: <code className="font-mono text-slate-700">{webdavStatus.host}</code>
+                  </p>
+                  {webdavStatus.error ? (
+                    <p className="text-[11px] text-rose-600 mt-1 leading-snug">{webdavStatus.error}</p>
+                  ) : (
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Menyokong muat naik <strong>E2EE</strong> &amp; <strong>Fail Asal (Raw)</strong>.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  Tetapkan <code className="font-mono text-slate-700">WEBDAV_URL</code>,{" "}
+                  <code className="font-mono text-slate-700">WEBDAV_USER</code>, dan{" "}
+                  <code className="font-mono text-slate-700">WEBDAV_PASS</code> dalam pemboleh ubah persekitaran pelayan (rujuk halaman Settings untuk panduan Bitrix24).
+                </p>
+              )}
             </div>
           </div>
         </div>
       </div>
 
       {/* Quick Folder Categories */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 mb-6">
-        {["Projects", "Areas", "Resources", "Archive"].map((folder) => (
-          <div key={folder} className="group flex cursor-pointer items-center gap-3.5 rounded-xl border border-slate-200 bg-white p-4 shadow-sm hover:border-sky-400 hover:shadow transition-all">
-            <div className="h-10 w-10 rounded-lg bg-sky-50 flex items-center justify-center shrink-0">
-              <HardDrive className="h-5 w-5 text-sky-600" />
-            </div>
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900">{folder}</h3>
-              <p className="text-xs text-slate-400">Encrypted Directory</p>
-            </div>
-          </div>
-        ))}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 mb-6">
+        {["Projects", "Areas", "Resources", "Archive"].map((folder) => {
+          const isActive = selectedFolder === folder;
+          return (
+            <button
+              key={folder}
+              type="button"
+              onClick={() => setSelectedFolder(isActive ? null : folder)}
+              className={`group flex items-center gap-3 rounded-xl border p-3.5 text-left transition-all ${
+                isActive
+                  ? "border-sky-500 bg-sky-50/70 shadow-xs"
+                  : "border-slate-200 bg-white hover:border-slate-300"
+              }`}
+            >
+              <div
+                className={`h-9 w-9 rounded-lg flex items-center justify-center shrink-0 ${
+                  isActive ? "bg-sky-600 text-white" : "bg-sky-50 text-sky-600"
+                }`}
+              >
+                <Folder className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-slate-900 truncate">{folder}</h3>
+                <p className="text-[11px] text-slate-500">
+                  {isActive ? "Penapis Aktif" : "Kategori Folder"}
+                </p>
+              </div>
+            </button>
+          );
+        })}
       </div>
 
-      {/* Documents List */}
-      <div className="flex-1 bg-white rounded-xl border border-slate-200 shadow-sm p-6">
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-            <FileText className="h-4 w-4 text-slate-500" />
-            Dokumen Bilik Kebal ({documents.length})
-          </h2>
-          <span className="text-xs text-slate-400">
-            Disimpan pada Cloudflare R2
-          </span>
+      {/* Main Content Card: Filter Tabs + Documents or Live WebDAV Browser */}
+      <div className="flex-1 bg-white rounded-xl border border-slate-200 shadow-xs p-6">
+        {/* Filter Navigation Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 mb-4 border-b border-slate-100">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: "all", label: `Semua Fail (${documents.length})` },
+                {
+                  id: "r2",
+                  label: `Cloudflare R2 (${documents.filter((d) => d.meta.storageProvider !== "webdav").length})`
+                },
+                {
+                  id: "webdav",
+                  label: `WebDAV Vault (${documents.filter((d) => d.meta.storageProvider === "webdav").length})`
+                },
+                { id: "webdav_live", label: "Pelayar WebDAV Langsung" }
+              ] as { id: ViewFilter; label: string }[]
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setViewFilter(tab.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  viewFilter === tab.id
+                    ? "bg-slate-900 text-white"
+                    : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {selectedFolder && viewFilter !== "webdav_live" && (
+            <button
+              type="button"
+              onClick={() => setSelectedFolder(null)}
+              className="text-xs font-semibold text-sky-600 hover:underline"
+            >
+              Kosongkan Penapis ({selectedFolder})
+            </button>
+          )}
         </div>
 
-        {documents.length === 0 ? (
+        {/* View 1: Live WebDAV Browser */}
+        {viewFilter === "webdav_live" ? (
+          <div>
+            {!webdavStatus?.configured ? (
+              <div className="flex flex-col items-center justify-center py-14 text-center">
+                <Globe className="h-10 w-10 text-slate-300 mb-3" />
+                <p className="text-sm font-semibold text-slate-700">
+                  Pelayan WebDAV Belum Dikonfigurasi
+                </p>
+                <p className="text-xs text-slate-500 mt-1 max-w-md">
+                  Tetapkan <code className="font-mono">WEBDAV_URL</code>,{" "}
+                  <code className="font-mono">WEBDAV_USER</code>, dan{" "}
+                  <code className="font-mono">WEBDAV_PASS</code> pada pemboleh ubah persekitaran pelayan untuk menyemak imbas Bitrix24 Drive atau pelayan WebDAV anda secara langsung.
+                </p>
+              </div>
+            ) : !webdavStatus.connected ? (
+              <div className="flex flex-col items-center justify-center py-14 text-center">
+                <AlertCircle className="h-10 w-10 text-rose-400 mb-3" />
+                <p className="text-sm font-semibold text-slate-800">Sambungan WebDAV Gagal</p>
+                <p className="text-xs text-rose-600 mt-1 max-w-md">{webdavStatus.error}</p>
+              </div>
+            ) : (
+              <>
+                {/* WebDAV Toolbar */}
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-4 bg-slate-50 p-3 rounded-lg border border-slate-200">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={navigateWebdavUp}
+                      disabled={webdavPath === "/" || loadingWebdavList}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" /> Atas
+                    </button>
+                    <span className="text-xs font-mono text-slate-700 truncate">
+                      {webdavPath || "/"}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowNewFolderInput(!showNewFolderInput)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5 text-indigo-600" />
+                      Folder Baharu
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => fetchWebdavDirectory(webdavPath)}
+                      disabled={loadingWebdavList}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loadingWebdavList ? "animate-spin" : ""}`} />
+                      Segar Semula
+                    </button>
+                  </div>
+                </div>
+
+                {/* Inline New Folder Form */}
+                {showNewFolderInput && (
+                  <form
+                    onSubmit={handleCreateWebdavFolder}
+                    className="mb-4 flex items-center gap-2 bg-indigo-50/60 p-3 rounded-lg border border-indigo-200"
+                  >
+                    <input
+                      type="text"
+                      value={newFolderName}
+                      onChange={(e) => setNewFolderName(e.target.value)}
+                      placeholder="Nama folder baharu..."
+                      required
+                      className="flex-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-hidden"
+                    />
+                    <button
+                      type="submit"
+                      disabled={creatingFolder}
+                      className="px-3 py-1.5 rounded-md bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {creatingFolder ? "Mencipta..." : "Cipta"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowNewFolderInput(false)}
+                      className="px-2.5 py-1.5 rounded-md text-xs font-semibold text-slate-600 hover:bg-slate-200"
+                    >
+                      Batal
+                    </button>
+                  </form>
+                )}
+
+                {loadingWebdavList ? (
+                  <div className="flex items-center justify-center py-14 text-slate-500 text-xs gap-2">
+                    <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+                    Memuatkan kandungan direktori WebDAV...
+                  </div>
+                ) : webdavItems.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-14 text-slate-400">
+                    <Folder className="h-8 w-8 opacity-40 mb-2" />
+                    <p className="text-xs font-medium text-slate-600">Folder ini kosong</p>
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-slate-100">
+                    {webdavItems.map((item) => (
+                      <li
+                        key={item.path}
+                        className="py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-slate-50/80 rounded-lg px-3 -mx-3 transition-colors"
+                      >
+                        <div
+                          className={`flex items-center gap-3 min-w-0 ${
+                            item.type === "directory" ? "cursor-pointer" : ""
+                          }`}
+                          onClick={() => {
+                            if (item.type === "directory") {
+                              fetchWebdavDirectory(item.path);
+                            }
+                          }}
+                        >
+                          <div
+                            className={`h-9 w-9 rounded-lg flex items-center justify-center shrink-0 ${
+                              item.type === "directory"
+                                ? "bg-indigo-50 text-indigo-600"
+                                : "bg-slate-100 text-slate-600"
+                            }`}
+                          >
+                            {item.type === "directory" ? (
+                              <Folder className="h-4 w-4" />
+                            ) : (
+                              <FileText className="h-4 w-4" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <h3 className="text-sm font-semibold text-slate-900 truncate">
+                              {item.basename}
+                            </h3>
+                            <div className="flex items-center gap-3 mt-0.5 text-[11px] text-slate-500">
+                              <span>{item.type === "directory" ? "Folder" : item.isEncrypted ? "E2EE .enc" : "Fail Asal"}</span>
+                              {item.type === "file" && (
+                                <span className="font-mono tabular-nums">{formatFileSize(item.size)}</span>
+                              )}
+                              {item.lastmod && (
+                                <span className="font-mono hidden sm:inline">
+                                  {new Date(item.lastmod).toLocaleDateString()}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {item.type === "directory" ? (
+                            <button
+                              type="button"
+                              onClick={() => fetchWebdavDirectory(item.path)}
+                              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                            >
+                              Buka
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadLiveWebdav(item)}
+                              disabled={downloadingId === item.path || deletingId === item.path}
+                              className="flex items-center gap-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 rounded-lg border border-indigo-200/60 disabled:opacity-50"
+                            >
+                              {downloadingId === item.path ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  {downloadStatus || "Memuat turun..."}
+                                </>
+                              ) : (
+                                <>
+                                  <Download className="h-3.5 w-3.5" />
+                                  {item.isEncrypted ? "Dekripsi & Muat Turun" : "Muat Turun"}
+                                </>
+                              )}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteWebdavItem(item)}
+                            disabled={deletingId === item.path}
+                            className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 px-3 py-1.5 rounded-lg border border-rose-200/60 disabled:opacity-50"
+                          >
+                            {deletingId === item.path ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            )}
+          </div>
+        ) : /* View 2: Unified Firestore Vault Documents List */ filteredDocuments.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-16 text-slate-400">
             <div className="h-12 w-12 rounded-full bg-slate-100 flex items-center justify-center mb-3">
               <FileText className="h-6 w-6 opacity-40 text-slate-600" />
             </div>
-            <p className="font-medium text-slate-600">Bilik kebal Cloud Drive anda kosong</p>
+            <p className="font-medium text-slate-600">Tiada dokumen dalam paparan ini</p>
             <p className="text-xs text-slate-400 mt-1 max-w-sm text-center">
-              Muat naik sebarang fail untuk menyulitkannya secara automatik menggunakan AES-256-GCM dan menyimpannya secara selamat pada Cloudflare R2.
+              Pilih penyedia Cloudflare R2 atau WebDAV di atas dan muat naik fail untuk menyimpannya dengan selamat.
             </p>
           </div>
         ) : (
           <ul className="divide-y divide-slate-100">
-            {documents.map((docItem) => {
+            {filteredDocuments.map((docItem) => {
+              const isWebDAV = docItem.meta.storageProvider === "webdav";
+              const isEncrypted = docItem.meta.isEncrypted !== false;
               return (
-                <li key={docItem.meta.id} className="py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-slate-50/80 rounded-lg px-3 -mx-3 transition-colors">
+                <li
+                  key={docItem.meta.id}
+                  className="py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-slate-50/80 rounded-lg px-3 -mx-3 transition-colors"
+                >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="h-9 w-9 rounded-lg flex items-center justify-center shrink-0 bg-orange-50 text-orange-600">
-                      <Server className="h-4 w-4" />
+                    <div
+                      className={`h-9 w-9 rounded-lg flex items-center justify-center shrink-0 ${
+                        isWebDAV ? "bg-indigo-50 text-indigo-600" : "bg-orange-50 text-orange-600"
+                      }`}
+                    >
+                      {isWebDAV ? <Globe className="h-4 w-4" /> : <Server className="h-4 w-4" />}
                     </div>
                     <div className="min-w-0">
                       <h3 className="text-sm font-semibold text-slate-900 truncate">
                         {docItem.decryptedTitle}
                       </h3>
-                      <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-orange-50 text-orange-700 border border-orange-200">
-                          Cloudflare R2
+                      <div className="flex items-center gap-3 mt-0.5 flex-wrap text-[11px] text-slate-500">
+                        <span className={`font-semibold ${isWebDAV ? "text-indigo-700" : "text-orange-700"}`}>
+                          {isWebDAV ? "WebDAV" : "Cloudflare R2"}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          {isEncrypted ? (
+                            <>
+                              <ShieldCheck className="h-3 w-3 text-emerald-600" />
+                              AES-256-GCM
+                            </>
+                          ) : (
+                            <>
+                              <Unlock className="h-3 w-3 text-amber-600" />
+                              Fail Asal (Raw)
+                            </>
+                          )}
                         </span>
                         {docItem.meta.fileSize && (
-                          <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                          <span className="font-mono tabular-nums">
                             {formatFileSize(docItem.meta.fileSize)}
                           </span>
                         )}
-                        <span className="text-[11px] text-slate-400">
+                        <span className="text-slate-400 truncate max-w-[180px]">
                           {docItem.meta.mimeType}
                         </span>
                       </div>
@@ -539,14 +1289,15 @@ export default function CloudDrive() {
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    <button 
-                      onClick={() => handleDownloadAndDecrypt(docItem)}
+                    <button
+                      onClick={() => handleDownloadDocument(docItem)}
                       disabled={downloadingId === docItem.meta.id || deletingId === docItem.meta.id}
                       className="flex items-center gap-1.5 text-xs font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 px-3 py-1.5 rounded-lg border border-sky-200/60 disabled:opacity-50 transition-colors"
                     >
                       {downloadingId === docItem.meta.id ? (
                         <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" /> {downloadStatus || "Mendekripsi..."}
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          {downloadStatus || "Memproses..."}
                         </>
                       ) : (
                         <>
@@ -554,8 +1305,8 @@ export default function CloudDrive() {
                         </>
                       )}
                     </button>
-                    <button 
-                      onClick={() => handleDelete(docItem)}
+                    <button
+                      onClick={() => setConfirmDeleteDoc(docItem)}
                       disabled={downloadingId === docItem.meta.id || deletingId === docItem.meta.id}
                       className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 px-3 py-1.5 rounded-lg border border-rose-200/60 disabled:opacity-50 transition-colors"
                     >
@@ -573,9 +1324,9 @@ export default function CloudDrive() {
         )}
       </div>
 
-      {/* Delete Confirmation Modal */}
+      {/* Delete Firestore Vault Document Modal */}
       {confirmDeleteDoc && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4 animate-in fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
           <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl border border-slate-100">
             <div className="flex items-center gap-3 text-rose-600 mb-3">
               <div className="h-10 w-10 rounded-xl bg-rose-50 flex items-center justify-center">
@@ -588,7 +1339,13 @@ export default function CloudDrive() {
             </div>
 
             <p className="text-sm text-slate-600 my-4 leading-relaxed">
-              Adakah anda pasti mahu memadam fail <strong className="font-semibold text-slate-900 font-mono">"{confirmDeleteDoc.decryptedTitle}"</strong> dari Cloudflare R2 dan pangkalan data anda?
+              Adakah anda pasti mahu memadam fail{" "}
+              <strong className="font-semibold text-slate-900 font-mono">
+                "{confirmDeleteDoc.decryptedTitle}"
+              </strong>{" "}
+              daripada{" "}
+              {confirmDeleteDoc.meta.storageProvider === "webdav" ? "WebDAV" : "Cloudflare R2"} dan
+              pangkalan data anda?
             </p>
 
             <div className="flex items-center justify-end gap-3 mt-6">
@@ -605,6 +1362,48 @@ export default function CloudDrive() {
                 className="px-4 py-2 rounded-lg text-sm font-semibold bg-rose-600 text-white hover:bg-rose-700 shadow-xs transition-colors"
               >
                 Padam Fail
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Live WebDAV Item Modal */}
+      {confirmDeleteWebdavItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl border border-slate-100">
+            <div className="flex items-center gap-3 text-rose-600 mb-3">
+              <div className="h-10 w-10 rounded-xl bg-rose-50 flex items-center justify-center">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Padam daripada WebDAV?</h3>
+                <p className="text-xs text-slate-500">Tindakan ini memadam fail terus di pelayan jauh</p>
+              </div>
+            </div>
+
+            <p className="text-sm text-slate-600 my-4 leading-relaxed">
+              Adakah anda pasti mahu memadam{" "}
+              <strong className="font-semibold text-slate-900 font-mono">
+                "{confirmDeleteWebdavItem.basename}"
+              </strong>{" "}
+              daripada pelayan WebDAV?
+            </p>
+
+            <div className="flex items-center justify-end gap-3 mt-6">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteWebdavItem(null)}
+                className="px-4 py-2 rounded-lg text-sm font-semibold text-slate-600 hover:bg-slate-100 transition-colors"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => executeDeleteWebdavItem(confirmDeleteWebdavItem)}
+                className="px-4 py-2 rounded-lg text-sm font-semibold bg-rose-600 text-white hover:bg-rose-700 shadow-xs transition-colors"
+              >
+                Padam Terus
               </button>
             </div>
           </div>

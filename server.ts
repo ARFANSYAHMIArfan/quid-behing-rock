@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express from "express";
 import path from "path";
 import cors from "cors";
@@ -10,6 +11,7 @@ import {
   HeadBucketCommand 
 } from "@aws-sdk/client-s3";
 import { Readable } from "stream";
+import { webdavRouter } from "./server/webdavRouter";
 
 // Cloudflare R2 Credentials & Defaults
 const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID || "582f56f4b43ffae6cd39f32868762050";
@@ -212,6 +214,9 @@ async function startServer() {
       res.status(500).json({ error: "R2_DELETE_ERROR", message: error.message });
     }
   });
+
+  // --- WEBDAV STORAGE PROXY API (Bitrix24 & Standard WebDAV) ---
+  app.use("/api/webdav", webdavRouter);
 
   // Vite middleware for frontend development
   if (process.env.NODE_ENV !== "production") {

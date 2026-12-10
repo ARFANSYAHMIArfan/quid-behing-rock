@@ -12,7 +12,8 @@ import {
   AlertCircle,
   ExternalLink,
   RefreshCw,
-  Loader2
+  Loader2,
+  Globe
 } from "lucide-react";
 import { useAuth } from "../contexts/AuthContext";
 import { useCrypto } from "../contexts/CryptoContext";
@@ -35,13 +36,48 @@ export default function Settings() {
   const [testingR2, setTestingR2] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
 
+  const [webdavStatus, setWebdavStatus] = useState<{
+    configured: boolean;
+    connected: boolean;
+    host?: string;
+    basePath?: string;
+    isBitrix24?: boolean;
+    error?: string;
+  } | null>(null);
+  const [testingWebdav, setTestingWebdav] = useState(false);
+
   const [gmailToken, setGmailToken] = useState<string | null>(null);
   const [connectingGmail, setConnectingGmail] = useState(false);
 
   useEffect(() => {
     checkR2Status();
+    checkWebdavStatus();
     setGmailToken(AuthService.getGmailAccessToken());
   }, []);
+
+  async function checkWebdavStatus() {
+    setTestingWebdav(true);
+    try {
+      const res = await fetch("/api/webdav/status");
+      if (res.ok) {
+        setWebdavStatus(await res.json());
+      } else {
+        setWebdavStatus({
+          configured: false,
+          connected: false,
+          error: `Gagal berhubung dengan pelayan WebDAV (HTTP ${res.status}).`
+        });
+      }
+    } catch (err: any) {
+      setWebdavStatus({
+        configured: false,
+        connected: false,
+        error: err.message || "Ralat menyemak status WebDAV."
+      });
+    } finally {
+      setTestingWebdav(false);
+    }
+  }
 
   async function checkR2Status() {
     setTestingR2(true);
@@ -203,6 +239,70 @@ export default function Settings() {
                     https://pub-bceec50286f2449da6fb6c9737572025.r2.dev <ExternalLink className="h-3 w-3" />
                   </a>
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Cloud Storage: WebDAV (Bitrix24 Drive) */}
+        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+          <div className="px-6 py-5 border-b border-slate-200 bg-slate-50/50 flex items-center justify-between">
+            <h3 className="text-base font-semibold leading-6 text-slate-900 flex items-center gap-2">
+              <Globe className="h-4 w-4 text-indigo-600" />
+              Storan Tambahan WebDAV {webdavStatus?.isBitrix24 ? "(Bitrix24 Drive)" : ""}
+            </h3>
+            {webdavStatus?.configured && webdavStatus?.connected ? (
+              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
+                <CheckCircle2 className="h-3 w-3" /> Sambungan Aktif
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 text-xs font-semibold text-amber-700 ring-1 ring-inset ring-amber-600/20">
+                <AlertCircle className="h-3 w-3" /> {webdavStatus?.configured ? "Ralat Sambungan" : "Belum Dikonfigurasi"}
+              </span>
+            )}
+          </div>
+
+          <div className="px-6 py-6 space-y-4">
+            <div className="rounded-xl border border-slate-200 p-4 bg-slate-50/60">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900">
+                    {webdavStatus?.configured ? `Hos: ${webdavStatus.host}` : "Sambungan Pelayan WebDAV / Bitrix24"}
+                  </h4>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Dikonfigurasikan melalui pemboleh ubah persekitaran pelayan (<code className="font-mono">WEBDAV_URL</code>, <code className="font-mono">WEBDAV_USER</code>, <code className="font-mono">WEBDAV_PASS</code>).
+                  </p>
+                </div>
+
+                <button
+                  onClick={checkWebdavStatus}
+                  disabled={testingWebdav}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition-colors shrink-0 disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${testingWebdav ? "animate-spin text-indigo-600" : ""}`} />
+                  {testingWebdav ? "Menguji..." : "Uji Sambungan WebDAV"}
+                </button>
+              </div>
+
+              {webdavStatus?.connected ? (
+                <div className="mt-3 p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                  <span>Sambungan ke pelayan WebDAV berjaya dan sedia digunakan di Cloud Drive!</span>
+                </div>
+              ) : webdavStatus?.error ? (
+                <div className="mt-3 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
+                  <AlertCircle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>{webdavStatus.error}</span>
+                </div>
+              ) : null}
+
+              <div className="mt-4 pt-4 border-t border-slate-200 text-xs text-slate-600 space-y-1.5">
+                <p className="font-semibold text-slate-800">Panduan Pantas Bitrix24 Drive:</p>
+                <ol className="list-decimal list-inside space-y-1 text-slate-600">
+                  <li>Tetapkan <code className="font-mono text-slate-800">WEBDAV_URL</code> kepada domain portal Bitrix24 anda atau pautan <strong>Drive → My Drive → Settings (⚙️) → Network Drive</strong>.</li>
+                  <li>Laluan lalai Bitrix24 kini disasarkan ke <code className="font-mono text-slate-800">/company/personal/user/1/disk/path/rfnsyhmi's workspace</code> (parameter sesi seperti <code className="font-mono">?_uls=...</code> ditapis secara automatik).</li>
+                  <li>Gunakan emel log masuk Bitrix24 anda sebagai <code className="font-mono text-slate-800">WEBDAV_USER</code> dan jana <strong>Application Password</strong> di <strong>Security → Application passwords → Documents</strong> untuk <code className="font-mono text-slate-800">WEBDAV_PASS</code>.</li>
+                </ol>
               </div>
             </div>
           </div>
